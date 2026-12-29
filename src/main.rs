@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod docker;
 mod models;
@@ -15,9 +17,10 @@ use models::*;
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tower_http::cors::CorsLayer;
 
 #[derive(Embed)]
@@ -36,26 +39,58 @@ struct AppState {
 }
 
 fn resolve_base_dir() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("container_config.json").exists() || cwd.join("Cargo.toml").exists() {
-            return cwd;
-        }
-    }
+    // 严格以 .exe 所在目录为准，避免因快捷方式或启动工作目录不同导致配置丢失
     if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..3 {
-            if let Some(d) = dir {
-                if d.join("container_config.json").exists() || d.join("Cargo.toml").exists() {
-                    return d;
+        if let Some(exe_dir) = exe.parent() {
+            // 仅在开发/仓库内直接运行 target/release 或 target/debug 产物时，回溯到包含 Cargo.toml 的项目根目录
+            let is_target_profile = exe_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("release") || n.eq_ignore_ascii_case("debug"))
+                .unwrap_or(false)
+                && exe_dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("target"))
+                    .unwrap_or(false);
+
+            if is_target_profile {
+                if let Some(repo_root) = exe_dir.parent().and_then(|p| p.parent()) {
+                    if repo_root.join("Cargo.toml").exists() {
+                        return repo_root.to_path_buf();
+                    }
                 }
-                dir = d.parent().map(|p| p.to_path_buf());
             }
-        }
-        if let Some(p) = exe.parent() {
-            return p.to_path_buf();
+            return exe_dir.to_path_buf();
         }
     }
     PathBuf::from(".")
+}
+
+fn is_port_already_running(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    StdTcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn has_flag(flag: &str) -> bool {
+    std::env::args().any(|a| a == flag)
 }
 
 fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -386,6 +421,18 @@ fn parse_port_from_args() -> u16 {
 
 #[tokio::main]
 async fn main() {
+    let port = parse_port_from_args();
+    let no_browser = has_flag("--no-browser");
+    let url = format!("http://localhost:{port}");
+
+    // 单实例检测：若端口已在监听，直接打开浏览器并优雅退出，不重复启动报错
+    if is_port_already_running(port) {
+        if !no_browser {
+            open_in_browser(&url);
+        }
+        return;
+    }
+
     let base_dir = resolve_base_dir();
     let config = ConfigStore::new(base_dir.clone());
     let docker = Arc::new(DockerService::new(config));
@@ -422,16 +469,30 @@ async fn main() {
         .layer(CorsLayer::permissive())
         .with_state(state);
 
-    let port = parse_port_from_args();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     println!("===========================================");
     println!("  LazyDocker Control v3.0 (Rust + Axum)");
     println!("  Config Dir: {}", base_dir.display());
-    println!("  Listening:  http://localhost:{port}");
+    println!("  Listening:  {url}");
     println!("===========================================");
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("绑定端口失败，请确认端口未被占用");
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(_) => {
+            if !no_browser {
+                open_in_browser(&url);
+            }
+            return;
+        }
+    };
+
+    if !no_browser {
+        let open_url = url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            open_in_browser(&open_url);
+        });
+    }
+
     axum::serve(listener, app).await.expect("HTTP 服务运行异常");
 }
